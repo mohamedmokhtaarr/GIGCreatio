@@ -72,13 +72,42 @@ public sealed class CreatioMembersSyncService
             throw new InvalidOperationException("INSERT has no mapped columns to send to Creatio.");
         }
 
-        await _dataService.InsertAsync(_sync.SchemaName, payload, ct);
+        ApplyContactDefaults(payload);
 
         var asrId = GetOracleMatchValue(oracleValues);
+        if (!string.IsNullOrWhiteSpace(asrId))
+        {
+            var existing = await FindMemberAsync(asrId, ct);
+            if (existing is not null)
+            {
+                var creatioId = existing.Value.GetProperty("Id").GetGuid();
+                await _dataService.UpdateByIdAsync(_sync.SchemaName, creatioId, payload, ct);
+                _logger.LogInformation(
+                    "Creatio INSERT upserted as UPDATE for {MatchColumn}={AsrId} (Id={CreatioId})",
+                    _sync.OracleMatchColumn,
+                    asrId,
+                    creatioId);
+                return;
+            }
+        }
+
+        await _dataService.InsertAsync(_sync.SchemaName, payload, ct);
+
         _logger.LogInformation(
             "Creatio INSERT success for {MatchColumn}={AsrId}",
             _sync.OracleMatchColumn,
             asrId ?? "(unknown)");
+    }
+
+    private static void ApplyContactDefaults(Dictionary<string, object?> payload)
+    {
+        if (!payload.ContainsKey("Name") &&
+            payload.TryGetValue("UsrINSURED_FST_NAME", out var firstName) &&
+            firstName is string name &&
+            !string.IsNullOrWhiteSpace(name))
+        {
+            payload["Name"] = name;
+        }
     }
 
     private async Task UpdateMemberAsync(ParsedChange parsed, CancellationToken ct)
@@ -159,7 +188,7 @@ public sealed class CreatioMembersSyncService
         }
 
         return await _dataService.SelectByFieldAsync(
-            _sync.SchemaName,
+            _sync.SchemaName, 
             _sync.CreatioMatchField,
             asrId,
             selectFields,

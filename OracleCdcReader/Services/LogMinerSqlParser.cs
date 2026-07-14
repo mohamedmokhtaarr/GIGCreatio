@@ -23,7 +23,7 @@ public static class LogMinerSqlParser
         {
             case "INSERT":
             {
-                var values = ParseInsert(sqlRedo);
+                var values = ParseInsert(sqlRedo, sqlUndo);
                 return new ParsedChange(values.Keys.ToArray(), values, NoValues, NoValues);
             }
             case "UPDATE":
@@ -45,7 +45,7 @@ public static class LogMinerSqlParser
             case "DELETE":
             {
                 // SQL_UNDO for a delete is an INSERT that reconstructs the removed row.
-                var oldValues = ParseInsert(sqlUndo);
+                var oldValues = ParseInsert(sqlUndo, null);
                 return new ParsedChange(NoColumns, NoValues, oldValues, NoValues);
             }
             default:
@@ -54,19 +54,35 @@ public static class LogMinerSqlParser
     }
 
     // Parses `insert into <table>(cols) values (vals)` into column -> value.
-    private static Dictionary<string, string?> ParseInsert(string sql)
+    // When LogMiner omits the column list, falls back to the row image in SQL_UNDO
+    // (for INSERT, undo is typically `delete ... where col = val and ...`).
+    private static Dictionary<string, string?> ParseInsert(string sql, string? sqlUndo)
     {
         var result = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
-        if (string.IsNullOrWhiteSpace(sql)) return result;
+        if (string.IsNullOrWhiteSpace(sql))
+        {
+            return TryInsertFallback(sqlUndo, result);
+        }
 
         var (colOpen, colClose) = FindParenGroup(sql, 0);
-        if (colOpen < 0) return result;
+        if (colOpen < 0)
+        {
+            return TryInsertFallback(sqlUndo, result);
+        }
 
-        int valuesPos = FindTopLevel(sql, "values", colClose);
-        if (valuesPos < 0) return result;
+        // Start after the column-list ')' — starting ON that ')' decrements depth below zero
+        // and prevents FindTopLevel from locating the VALUES keyword.
+        int valuesPos = FindTopLevel(sql, "values", colClose + 1);
+        if (valuesPos < 0)
+        {
+            return TryInsertFallback(sqlUndo, result);
+        }
 
         var (valOpen, valClose) = FindParenGroup(sql, valuesPos);
-        if (valOpen < 0) return result;
+        if (valOpen < 0)
+        {
+            return TryInsertFallback(sqlUndo, result);
+        }
 
         var columns = SplitTopLevel(sql.Substring(colOpen + 1, colClose - colOpen - 1), ',');
         var values = SplitTopLevel(sql.Substring(valOpen + 1, valClose - valOpen - 1), ',');
@@ -77,6 +93,26 @@ public static class LogMinerSqlParser
             if (col.Length == 0) continue;
             result[col] = i < values.Count ? CleanValue(values[i]) : null;
         }
+
+        return result.Count > 0 ? result : TryInsertFallback(sqlUndo, result);
+    }
+
+    private static Dictionary<string, string?> TryInsertFallback(
+        string? sqlUndo,
+        Dictionary<string, string?> result)
+    {
+        if (string.IsNullOrWhiteSpace(sqlUndo))
+        {
+            return result;
+        }
+
+        // INSERT undo is a DELETE with the full row in its WHERE clause.
+        var fromWhere = ParseWhereClause(sqlUndo);
+        foreach (var kvp in fromWhere)
+        {
+            result[kvp.Key] = kvp.Value;
+        }
+
         return result;
     }
 
