@@ -1,8 +1,10 @@
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Configuration;
 using Oracle.ManagedDataAccess.Client;
+using OracleCdcReader.Composition;
+using OracleCdcReader.Configuration;
 using OracleCdcReader.Services;
 
 var builder = Host.CreateApplicationBuilder(args);
@@ -14,19 +16,21 @@ builder.Logging.AddConsole();
 builder.Services.AddSingleton<CheckpointService>();
 builder.Services.AddSingleton<ChangeWriter>();
 builder.Services.AddSingleton<LogMinerService>();
+builder.Services.AddSingleton(sp => CreatioServiceFactory.CreateSyncService(
+    sp.GetRequiredService<IConfiguration>(),
+    sp));
 builder.Services.AddHostedService<CdcWorker>();
 
 var host = builder.Build();
 await host.RunAsync();
 
-// ---------------------------------------------------------------------------
-// BackgroundService that drives the CDC polling loop
-// ---------------------------------------------------------------------------
 sealed class CdcWorker : BackgroundService
 {
     private readonly LogMinerService _logMiner;
     private readonly CheckpointService _checkpoint;
     private readonly ChangeWriter _writer;
+    private readonly CreatioMembersSyncService _creatioSync;
+    private readonly SyncSettings _syncSettings;
     private readonly ILogger<CdcWorker> _logger;
     private readonly int _pollIntervalSeconds;
 
@@ -34,12 +38,15 @@ sealed class CdcWorker : BackgroundService
         LogMinerService logMiner,
         CheckpointService checkpoint,
         ChangeWriter writer,
+        CreatioMembersSyncService creatioSync,
         IConfiguration configuration,
         ILogger<CdcWorker> logger)
     {
         _logMiner = logMiner;
         _checkpoint = checkpoint;
         _writer = writer;
+        _creatioSync = creatioSync;
+        _syncSettings = configuration.GetSection(SyncSettings.SectionName).Get<SyncSettings>() ?? new SyncSettings();
         _logger = logger;
         _pollIntervalSeconds = configuration.GetValue("Polling:IntervalSeconds", 3);
     }
@@ -48,7 +55,23 @@ sealed class CdcWorker : BackgroundService
     {
         _logger.LogInformation("OracleCdcReader started — polling every {Interval}s", _pollIntervalSeconds);
 
-        // One-time, best-effort heads-up if unchanged fields won't be fully captured.
+        if (_syncSettings.Enabled)
+        {
+            try
+            {
+                await _creatioSync.EnsureLoggedInAsync(stoppingToken);
+                _logger.LogInformation(
+                    "Creatio sync enabled — schema: {Schema}, match: {OracleCol} → {CreatioField}",
+                    _syncSettings.SchemaName,
+                    _syncSettings.OracleMatchColumn,
+                    _syncSettings.CreatioMatchField);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Creatio login failed at startup — sync will retry on first change");
+            }
+        }
+
         await _logMiner.WarnIfSupplementalLoggingMissingAsync(stoppingToken);
 
         int backoffSeconds = 0;
@@ -58,10 +81,7 @@ sealed class CdcWorker : BackgroundService
             try
             {
                 await PollOnceAsync(stoppingToken);
-
-                // Reset backoff on success
                 backoffSeconds = 0;
-
                 await Task.Delay(TimeSpan.FromSeconds(_pollIntervalSeconds), stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -76,7 +96,6 @@ sealed class CdcWorker : BackgroundService
             }
             catch (OracleException ex)
             {
-                // Connection drop or other Oracle error — exponential backoff
                 backoffSeconds = backoffSeconds == 0 ? 2 : Math.Min(backoffSeconds * 2, 60);
                 _logger.LogError(ex, "Oracle error — retrying in {Backoff}s", backoffSeconds);
                 await Task.Delay(TimeSpan.FromSeconds(backoffSeconds), stoppingToken);
@@ -94,13 +113,11 @@ sealed class CdcWorker : BackgroundService
 
     private async Task PollOnceAsync(CancellationToken ct)
     {
-        // Determine SCN range
         long? lastScn = _checkpoint.ReadCheckpoint();
         long currentScn = await _logMiner.GetCurrentScnAsync(ct);
 
         if (lastScn is null)
         {
-            // First run — save current SCN as starting point
             _checkpoint.WriteCheckpoint(currentScn);
             _logger.LogInformation("First run — checkpoint initialized at SCN {Scn}", currentScn);
             return;
@@ -108,7 +125,6 @@ sealed class CdcWorker : BackgroundService
 
         if (currentScn <= lastScn.Value)
         {
-            // No new changes
             return;
         }
 
@@ -121,7 +137,6 @@ sealed class CdcWorker : BackgroundService
             await _writer.WriteEventAsync(evt);
             eventCount++;
 
-            // Console summary line
             var shortTable = evt.TableName.Contains('.')
                 ? evt.TableName.Split('.')[^1]
                 : evt.TableName;
@@ -131,9 +146,22 @@ sealed class CdcWorker : BackgroundService
                 evt.Operation,
                 shortTable,
                 evt.Scn);
+
+            if (_syncSettings.Enabled)
+            {
+                try
+                {
+                    var parsed = LogMinerSqlParser.Parse(evt.Operation, evt.SqlRedo, evt.SqlUndo);
+                    await _creatioSync.SyncChangeAsync(evt.Operation, parsed, ct);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Creatio sync failed for SCN {Scn} — CDC file written, continuing", evt.Scn);
+                    await _writer.WriteErrorAsync($"Creatio sync failed SCN {evt.Scn}: {ex.Message}");
+                }
+            }
         }
 
-        // Update checkpoint to current SCN
         _checkpoint.WriteCheckpoint(endScn);
 
         if (eventCount > 0)

@@ -1,104 +1,46 @@
-# OracleCdcReader
+# OracleCdcReader + Creatio Members Sync
 
-A .NET 10 console application that reads Oracle 19c redo logs using LogMiner and writes change events to structured daily text files.
+Watches Oracle `GIG_MEMBERS_AB` via LogMiner and syncs changes to Creatio **Members** (Contact object) at `http://10.0.20.135:83/`.
 
-## Monitored Tables
+## Field mapping
 
-- `EXTERNALNSA.HK_CONTACT`
-- `EXTERNALNSA.HK_CLAIMS`
+| Oracle (`GIG_MEMBERS_AB`) | Creatio UI label | Creatio API field (`Contact`) |
+|---|---|---|
+| `ASR_ID` | ASR_ID | `UsrASR_ID` |
+| `ASR_FST_NAME` | INSURED_FST_NAME | `UsrINSURED_FST_NAME` |
+| `ASR_FAM_NAME` | INSURED_FAM_NAME | `UsrINSURED_FAM_NAME` |
 
-Both tables reside in `CDB$ROOT` (CON_ID = 1).
+The Members section in Creatio is a Freestyle app data model backed by the **Contact** schema.
 
-## Prerequisites
+## Run
 
-- .NET 10 SDK
-- Oracle 19c database (CDB mode)
-- Oracle user with SYSDBA privilege
-
-### Required Oracle Grants
-
-Connect as SYSDBA and grant the following to the user that will run LogMiner:
-
-```sql
-GRANT LOGMINING TO sys;
-GRANT SELECT ANY DICTIONARY TO sys;
-GRANT EXECUTE ON DBMS_LOGMNR TO sys;
-GRANT EXECUTE ON DBMS_LOGMNR_D TO sys;
-```
-
-> **Note:** When connecting as `SYS` with `DBA Privilege=SYSDBA`, these grants are typically already in place. If you use a different user, apply the grants to that user.
-
-### Supplemental Logging
-
-LogMiner requires supplemental logging to be enabled. Run as SYSDBA:
-
-```sql
-ALTER DATABASE ADD SUPPLEMENTAL LOG DATA;
-ALTER DATABASE ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS;
-```
-
-## Configuration
-
-Edit `appsettings.json` before running:
-
-```json
-{
-  "Oracle": {
-    "ConnectionString": "User Id=sys;Password=YourPassword;Data Source=localhost:1521/ORCL;DBA Privilege=SYSDBA;"
-  },
-  "Output": {
-    "Directory": "C:/CdcOutput"
-  },
-  "Polling": {
-    "IntervalSeconds": 3
-  }
-}
-```
-
-## Build and Run
-
-```bash
-cd OracleCdcReader
-dotnet build
+```powershell
+cd D:\Asset\Projects\gigcreatio\OracleCdcReader
 dotnet run
 ```
 
-The application will:
+When you run this SQL in Oracle:
 
-1. Connect to Oracle as SYSDBA
-2. On first run, read the current SCN and save it to `checkpoint.txt`
-3. Poll every 3 seconds for new changes in the redo logs
-4. Write change events to `cdc_changes_YYYYMMDD.txt` in the output directory
-5. Print a summary line to the console for each captured event
-
-Press `Ctrl+C` to shut down gracefully.
-
-## Output
-
-### Change Event File (`cdc_changes_YYYYMMDD.txt`)
-
-```
-=====================================
-Timestamp : 2024-01-15 14:23:01
-Operation : UPDATE
-Table     : EXTERNALNSA.HK_CLAIMS
-SCN       : 1234567
-TxnId     : 01002300
-SQL_REDO  : update "EXTERNALNSA"."HK_CLAIMS" set "STATUS" = 'CLOSED' where ...
-SQL_UNDO  : update "EXTERNALNSA"."HK_CLAIMS" set "STATUS" = 'OPEN' where ...
-=====================================
+```sql
+update gig_members_ab
+set asr_fst_name = 'Abdullah.'
+where asr_id = '1007005141';
+commit;
 ```
 
-### Console Output
+the app will detect the change within ~3 seconds and update the matching Creatio member.
 
-```
-[14:23:01] UPDATE on HK_CLAIMS | SCN: 1234567
-```
+## Configuration (`appsettings.json`)
 
-### Error Log (`errors_YYYYMMDD.txt`)
+- `Creatio:BaseUrl` — `http://10.0.20.135:83`
+- `Sync:SchemaName` — Creatio object code (default: `Contact`)
+- `Sync:CreatioMatchField` — `UsrASR_ID`
+- `Sync:FieldMap` — Oracle column to Creatio field mapping
 
-Recoverable errors (ORA-01284, ORA-00942) are logged here and the application continues polling.
+## Prerequisites on Creatio
 
-## Checkpoint
+The Members UI uses the **Contact** object with custom columns:
 
-The file `checkpoint.txt` (in the application directory) stores the last processed SCN. Delete this file to re-initialize from the current SCN on next startup.
+- `UsrASR_ID`
+- `UsrINSURED_FST_NAME`
+- `UsrINSURED_FAM_NAME`
